@@ -2,6 +2,8 @@ const mqtt = require('mqtt');
 const config = require('../config');
 const fs = require('fs');
 const path = require('path');
+const GossipManager = require('./gossip-manager');
+
 
 // 1. DEFINICIONES Y CONFIGURACIÓN (CRÍTICO: Hoisting)
 const CLOCK_DRIFT_RATE = parseFloat(process.env.CLOCK_DRIFT_RATE || '0');
@@ -14,9 +16,6 @@ const LOG_FILE = path.join(__dirname, `log_${DEVICE_ID}.log`);
 
 // --- Configuración de Elección (Bully + Titán) ---
 const MY_PRIORITY = parseInt(process.env.PROCESS_PRIORITY || '0');
-const ELECTION_PARTICIPANTS = (process.env.ELECTION_PARTICIPANTS || '').split(',');
-const TOTAL_NODES = ELECTION_PARTICIPANTS.length || 5;
-const QUORUM_SIZE = Math.floor(TOTAL_NODES / 2) + 1;
 
 const LEASE_DURATION = 5000;
 const LEASE_RENEWAL = 2000;
@@ -61,12 +60,29 @@ const client = mqtt.connect(brokerUrl, {
   will: { topic: statusTopic, payload: JSON.stringify({ deviceId: DEVICE_ID, status: 'offline' }), qos: 1, retain: true }
 });
 
+let gossipManager = null;
+
+// Modificar la función getClusterSize() o agregar si no existe
+function getClusterSize() {
+  return gossipManager ? gossipManager.getClusterSize() : 1;
+}
+
+// Modificar QUORUM_SIZE para que sea dinámico:
+function getQuorumSize() {
+  const clusterSize = getClusterSize();
+  return Math.floor(clusterSize / 2) + 1;
+}
+
+
 // ============================================================================
 //                            CICLO DE VIDA
 // ============================================================================
 
 client.on('connect', () => {
   console.log(`[INFO] ${DEVICE_ID} (Prio: ${MY_PRIORITY}) conectado.`);
+
+   // Inicializar Gossip Manager
+  gossipManager = new GossipManager(DEVICE_ID,MY_PRIORITY,client);
 
   // Suscripciones
   client.subscribe(config.topics.time_response(DEVICE_ID));
@@ -92,6 +108,13 @@ client.on('connect', () => {
 });
 
 client.on('message', (topic, message) => {
+
+  // GOSSIP: Manejar primero los mensajes de membresía
+  if (topic === 'gossip/membership') {
+    gossipManager.handleGossipMessage(topic, message);
+    return; // No procesar más
+  }
+
   // 1. INTERCEPTOR DE CAOS
   if (topic.includes('chaos/control')) {
     try {
@@ -170,6 +193,7 @@ client.on('message', (topic, message) => {
   if (topic === 'election/quorum_ack') {
     if (electionInProgress) quorumResponses++;
   }
+
 });
 
 // ============================================================================
@@ -224,11 +248,17 @@ function handleElectionMessages(topic, payload) {
 
 function declareVictory() {
   // Lógica de Quórum
+  const DYNAMIC_QUORUM_SIZE = getQuorumSize(); // Usar función dinámica
   quorumResponses = 1;
   client.publish('election/quorum_check', JSON.stringify({ candidateId: DEVICE_ID }));
   setTimeout(() => {
-    if (quorumResponses >= QUORUM_SIZE) performVictory();
-    else stepDown();
+    if (quorumResponses >= DYNAMIC_QUORUM_SIZE) {
+      console.log(`[ELECTION] Quórum alcanzado (${quorumResponses}/${DYNAMIC_QUORUM_SIZE})`);
+      performVictory();
+    } else {
+      console.log(`[ELECTION] Quórum NO alcanzado (${quorumResponses}/${DYNAMIC_QUORUM_SIZE})`);
+      stepDown();
+    }
   }, 1500);
 }
 
@@ -394,3 +424,21 @@ function releaseLock() {
   sensorState = 'IDLE';
   client.publish(config.topics.mutex_release, JSON.stringify({ deviceId: DEVICE_ID }), { qos: 1 });
 }
+
+process.on('SIGTERM', () => {
+  console.log('[INFO] Recibido SIGTERM, cerrando...');
+  if (gossipManager) {
+    gossipManager.stop();
+  }
+  client.end();
+  process.exit(0);
+});
+
+process.on('SIGINT', () => {
+  console.log('[INFO] Recibido SIGINT, cerrando...');
+  if (gossipManager) {
+    gossipManager.announceLeave();
+  }
+  client.end();
+  process.exit(0);
+});
