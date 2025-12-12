@@ -3,6 +3,7 @@ const config = require('../config');
 const fs = require('fs');
 const path = require('path');
 const GossipManager = require('./gossip-manager');
+const RaftElection = require('./raft-election');
 
 
 // 1. DEFINICIONES Y CONFIGURACIÓN (CRÍTICO: Hoisting)
@@ -17,6 +18,7 @@ const LOG_FILE = path.join(__dirname, `log_${DEVICE_ID}.log`);
 // --- Configuración de Elección (Bully + Titán) ---
 const MY_PRIORITY = parseInt(process.env.PROCESS_PRIORITY || '0');
 
+/*
 const LEASE_DURATION = 5000;
 const LEASE_RENEWAL = 2000;
 let lastLeaseSeen = Date.now();
@@ -30,6 +32,7 @@ let lastHeartbeatTime = Date.now();
 const HEARTBEAT_INTERVAL = 2000;
 const LEADER_TIMEOUT = 5000;
 const ELECTION_TIMEOUT = 3000;
+*/
 
 // --- Estado Mutex (Cliente) ---
 let sensorState = 'IDLE';
@@ -60,6 +63,9 @@ const client = mqtt.connect(brokerUrl, {
   will: { topic: statusTopic, payload: JSON.stringify({ deviceId: DEVICE_ID, status: 'offline' }), qos: 1, retain: true }
 });
 
+// --- RAFT ELECTION MANAGER ---
+let raftElection = null;
+// --- GOSSIP MANAGER ---
 let gossipManager = null;
 
 // Modificar la función getClusterSize() o agregar si no existe
@@ -73,6 +79,11 @@ function getQuorumSize() {
   return Math.floor(clusterSize / 2) + 1;
 }
 
+// Función para verificar si soy líder
+function isLeader() {
+  return raftElection ? raftElection.isLeader() : false;
+}
+
 
 // ============================================================================
 //                            CICLO DE VIDA
@@ -84,16 +95,28 @@ client.on('connect', () => {
    // Inicializar Gossip Manager
   gossipManager = new GossipManager(DEVICE_ID,MY_PRIORITY,client);
 
+  // Inicializar Raft Election
+  console.log('[INFO] Inicializando Raft Election...');
+  raftElection = new RaftElection(DEVICE_ID, MY_PRIORITY, gossipManager, client);
+  console.log('[INFO] Raft Election inicializado');
+
+  // REGISTRAR CALLBACKS 
+  raftElection.onBecomeLeader = becomeCoordinator;
+  raftElection.onStepDown = stepDown;
+  
+  console.log('[INFO] Raft Election inicializado con callbacks');
+
   // Suscripciones
   client.subscribe(config.topics.time_response(DEVICE_ID));
   client.subscribe(config.topics.mutex_grant(DEVICE_ID));
+  /*
   client.subscribe(config.topics.election.heartbeat);
   client.subscribe(config.topics.election.messages);
   client.subscribe(config.topics.election.coordinator);
   client.subscribe('election/lease');
   client.subscribe('election/quorum_check');
   client.subscribe('election/quorum_ack');
-
+  */
   // Suscripción a Canal de Caos
   client.subscribe('utp/sistemas_distribuidos/grupo1/chaos/control');
 
@@ -101,8 +124,11 @@ client.on('connect', () => {
   setInterval(publishTelemetry, 5000);
   setInterval(syncClock, 30000);
   setTimeout(() => { setInterval(requestCalibration, CALIBRATION_INTERVAL_MS); }, 5000);
+
+  /*
   setInterval(checkLeaderStatus, 1000);
   setInterval(sendHeartbeat, HEARTBEAT_INTERVAL);
+  */
 
   client.publish(statusTopic, JSON.stringify({ deviceId: DEVICE_ID, status: 'online' }), { retain: true });
 });
@@ -113,6 +139,18 @@ client.on('message', (topic, message) => {
   if (topic === 'gossip/membership') {
     gossipManager.handleGossipMessage(topic, message);
     return; // No procesar más
+  }
+
+  // AGREGAR: Manejar mensajes de Raft Election
+  if (topic.startsWith('election/term/')) {
+    raftElection.handleElectionMessage(topic, message);
+    return;
+  }
+
+  // También manejar el topic de coordinador para compatibilidad
+  if (topic === 'election/coordinator') {
+    raftElection.handleElectionMessage(topic, message);
+    return;
   }
 
   // 1. INTERCEPTOR DE CAOS
@@ -141,13 +179,14 @@ client.on('message', (topic, message) => {
 
   const payload = JSON.parse(message.toString());
 
-  // 2. LÓGICA DE NEGOCIO (Solo si está vivo)
+  /*
   if (topic.startsWith('utp/sistemas_distribuidos/grupo1/election')) {
     handleElectionMessages(topic, payload);
     return;
   }
+  */
 
-  if (isCoordinator) {
+  if (isLeader()) {
     if (topic === config.topics.mutex_request) {
       handleCoordRequest(payload.deviceId);
       return;
@@ -176,6 +215,7 @@ client.on('message', (topic, message) => {
     clockOffset = correctTime - getSimulatedTime().getTime();
   }
 
+  /*
   // Lease y Quórum
   if (topic === 'election/lease') {
     const leaseData = payload; // Ya parseado arriba
@@ -193,6 +233,7 @@ client.on('message', (topic, message) => {
   if (topic === 'election/quorum_ack') {
     if (electionInProgress) quorumResponses++;
   }
+  */
 
 });
 
@@ -200,6 +241,7 @@ client.on('message', (topic, message) => {
 //                          ALGORITMOS DISTRIBUIDOS
 // ============================================================================
 
+/*
 function sendHeartbeat() {
   if (isSimulatingFailure) return;
   if (!isCoordinator) {
@@ -274,11 +316,17 @@ function performVictory() {
     }
   }, LEASE_RENEWAL);
 }
+*/
 
 function becomeCoordinator() {
+
+  console.log(`[MUTEX] Asumiendo rol de coordinador de mutex`);
+  
+  /*
   if (isCoordinator) return;
   isCoordinator = true;
   electionInProgress = false;
+  */
 
   coord_isLockAvailable = true;
   coord_lockHolder = null;
@@ -292,8 +340,12 @@ function becomeCoordinator() {
 }
 
 function stepDown() {
+
+  /*
   isCoordinator = false;
   if (leaseInterval) clearInterval(leaseInterval);
+  */
+  console.log(`[MUTEX] Dejando rol de coordinador de mutex`);
   client.unsubscribe(config.topics.mutex_request);
   client.unsubscribe(config.topics.mutex_release);
 }
@@ -404,7 +456,9 @@ function publishTelemetry() {
     timestamp: new Date().toISOString(),
     lamport_ts: lamportClock,
     vector_clock: vectorClock,
-    sensor_state: isCoordinator ? 'COORDINATOR' : sensorState
+    sensor_state: isLeader() ? 'LEADER' : sensorState,
+    raft_term: raftElection ? raftElection.getCurrentTerm() : 0, 
+    raft_role: raftElection ? raftElection.role : 'UNKNOWN'
   };
   client.publish(config.topics.telemetry(DEVICE_ID), JSON.stringify(telemetryData));
 }
@@ -412,7 +466,7 @@ function publishTelemetry() {
 function getSimulatedTime() { return new Date(); } // Placeholder simple
 function syncClock() { if (!isSimulatingFailure) client.publish(config.topics.time_request, JSON.stringify({ t1: Date.now() })); }
 function requestCalibration() {
-  if (!isSimulatingFailure && sensorState === 'IDLE' && !isCoordinator) {
+  if (!isSimulatingFailure && sensorState === 'IDLE' && !isLeader()) {
     sensorState = 'REQUESTING';
     client.publish(config.topics.mutex_request, JSON.stringify({ deviceId: DEVICE_ID }), { qos: 1 });
   }
@@ -430,6 +484,9 @@ process.on('SIGTERM', () => {
   if (gossipManager) {
     gossipManager.stop();
   }
+  if (raftElection) {
+    raftElection.stepDownToFollower();
+  }
   client.end();
   process.exit(0);
 });
@@ -438,6 +495,9 @@ process.on('SIGINT', () => {
   console.log('[INFO] Recibido SIGINT, cerrando...');
   if (gossipManager) {
     gossipManager.announceLeave();
+  }
+  if (raftElection) {
+    raftElection.stepDownToFollower();
   }
   client.end();
   process.exit(0);
